@@ -121,8 +121,9 @@ pub fn preflight_restore(paths: &Paths, id: &str, close_desktop: bool) -> Result
     Ok(())
 }
 pub fn restore(paths: &Paths, id: &str, close_desktop: bool, relaunch: bool) -> Result<()> {
+    let was_running = running()?;
     preflight_restore(paths, id, close_desktop)?;
-    if running()? {
+    if was_running {
         close()?;
     }
     if has_profile(&paths.desktop_live) {
@@ -137,7 +138,7 @@ pub fn restore(paths: &Paths, id: &str, close_desktop: bool, relaunch: bool) -> 
         )?;
     }
     copy_profile(&paths.desktop_snapshots.join(id), &paths.desktop_live, true)?;
-    if relaunch {
+    if relaunch && was_running {
         launch()?;
     }
     Ok(())

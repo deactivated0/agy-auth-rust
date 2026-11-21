@@ -958,6 +958,6 @@ pub fn run_switcher() -> Result<()> {
     if r.accounts.is_empty() {
         bail!("no registered accounts");
     }
-    tui::dashboard(&store, &mut r, Target::All, false, false)?;
+    tui::dashboard(&store, &mut r, Target::All, true, true)?;
     Ok(())
 }

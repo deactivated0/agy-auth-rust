@@ -138,6 +138,14 @@ impl Store {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(value) = read_keyring_linux("gemini", "antigravity") {
+                    if let Ok(creds) = Credential::from_bytes(value.into_bytes()) {
+                        return Ok(creds);
+                    }
+                }
+            }
         }
         Credential::from_bytes(read_limit(&self.paths.live_token, 4 << 20)?)
             .context("missing or invalid live agy credential")
@@ -159,17 +167,36 @@ impl Store {
         atomic_write(&self.paths.live_token, &credential.raw)?;
         let mut warnings = vec![];
         if env::var("AGY_AUTH_STORAGE").as_deref() != Ok("file") {
-            match keyring::Entry::new("gemini", "antigravity") {
-                Ok(entry) => {
-                    if let Err(e) = entry.set_password(std::str::from_utf8(&credential.raw)?) {
-                        warnings.push(format!(
-                            "keyring write failed, file fallback is current: {e}"
-                        ));
+            let mut written = false;
+            let secret_str = match std::str::from_utf8(&credential.raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    warnings.push(format!("credential is not valid UTF-8: {e}"));
+                    ""
+                }
+            };
+            if !secret_str.is_empty() {
+                if let Ok(entry) = keyring::Entry::new("gemini", "antigravity") {
+                    if entry.set_password(secret_str).is_ok() {
+                        written = true;
                     }
                 }
-                Err(e) => warnings.push(format!(
-                    "keyring unavailable, file fallback is current: {e}"
-                )),
+                #[cfg(target_os = "linux")]
+                {
+                    if !written {
+                        if let Err(e) = write_keyring_linux("gemini", "antigravity", secret_str) {
+                            warnings.push(format!(
+                                "keyring write failed, file fallback is current: {e}"
+                            ));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    if !written {
+                        warnings.push("keyring unavailable, file fallback is current".into());
+                    }
+                }
             }
         }
         self.sync_settings(credential)?;
@@ -382,6 +409,10 @@ impl Store {
                 if let Ok(entry) = keyring::Entry::new("gemini", "antigravity") {
                     let _ = entry.delete_password();
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = delete_keyring_linux("gemini", "antigravity");
+                }
             }
         }
         Ok(())
@@ -493,6 +524,100 @@ impl Store {
         }
         Ok(count)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_keyring_linux(service: &str, username: &str, secret: &str) -> Result<(), String> {
+    use secret_service::blocking::SecretService;
+    use secret_service::EncryptionType;
+    use std::collections::HashMap;
+
+    let ss = SecretService::connect(EncryptionType::Dh).map_err(|e| e.to_string())?;
+    let mut search = HashMap::new();
+    search.insert("service", service);
+    search.insert("username", username);
+    let items = ss.search_items(search).map_err(|e| e.to_string())?;
+    let mut all_items: Vec<_> = items.unlocked;
+    for locked in items.locked {
+        let _ = locked.unlock();
+        all_items.push(locked);
+    }
+    if all_items.is_empty() {
+        let collection = ss.get_default_collection().map_err(|e| e.to_string())?;
+        let mut attrs = HashMap::new();
+        attrs.insert("service", service);
+        attrs.insert("username", username);
+        collection
+            .create_item(
+                &format!("Password for '{username}' on '{service}'"),
+                attrs,
+                secret.as_bytes(),
+                true,
+                "text/plain",
+            )
+            .map_err(|e| e.to_string())?;
+    } else {
+        all_items[0]
+            .set_secret(secret.as_bytes(), "text/plain")
+            .map_err(|e| e.to_string())?;
+        for duplicate in all_items.into_iter().skip(1) {
+            let _ = duplicate.delete();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_keyring_linux(service: &str, username: &str) -> Option<String> {
+    use secret_service::blocking::SecretService;
+    use secret_service::EncryptionType;
+    use std::collections::HashMap;
+
+    let ss = SecretService::connect(EncryptionType::Dh).ok()?;
+    let mut search = HashMap::new();
+    search.insert("service", service);
+    search.insert("username", username);
+    let items = ss.search_items(search).ok()?;
+    let mut all_items: Vec<_> = items.unlocked;
+    for locked in items.locked {
+        let _ = locked.unlock();
+        all_items.push(locked);
+    }
+    if all_items.len() > 1 {
+        for duplicate in all_items.iter().skip(1) {
+            let _ = duplicate.delete();
+        }
+    }
+    if let Some(item) = all_items.first() {
+        if let Ok(bytes) = item.get_secret() {
+            if let Ok(s) = String::from_utf8(bytes) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn delete_keyring_linux(service: &str, username: &str) -> Result<(), String> {
+    use secret_service::blocking::SecretService;
+    use secret_service::EncryptionType;
+    use std::collections::HashMap;
+
+    let ss = SecretService::connect(EncryptionType::Dh).map_err(|e| e.to_string())?;
+    let mut search = HashMap::new();
+    search.insert("service", service);
+    search.insert("username", username);
+    let items = ss.search_items(search).map_err(|e| e.to_string())?;
+    let mut all_items: Vec<_> = items.unlocked;
+    for locked in items.locked {
+        let _ = locked.unlock();
+        all_items.push(locked);
+    }
+    for item in all_items {
+        let _ = item.delete();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

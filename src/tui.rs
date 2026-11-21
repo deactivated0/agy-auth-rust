@@ -778,13 +778,49 @@ pub fn dashboard(
                     let name = target_account.display();
 
                     drop(_guard);
-                    let messages =
-                        activate(store, reg, &target_id, target, close_desktop, relaunch)?;
-                    println!("Switched to {name}. Restart running agy sessions.");
-                    for msg in messages {
-                        eprintln!("warning: {msg}");
+                    match activate(store, reg, &target_id, target, close_desktop, relaunch) {
+                        Ok(messages) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                let _ = std::process::Command::new("notify-send")
+                                    .args([
+                                        "-a",
+                                        "Switch AGY Auth",
+                                        "-i",
+                                        "preferences-desktop-user",
+                                        "Antigravity Auth Switched",
+                                        &format!(
+                                            "Active account: {name}\nRestart running agy sessions."
+                                        ),
+                                    ])
+                                    .spawn();
+                            }
+                            println!("Switched to {name}. Restart running agy sessions.");
+                            for msg in messages {
+                                eprintln!("warning: {msg}");
+                            }
+                            return Ok(Some(target_id));
+                        }
+                        Err(err) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                let _ = std::process::Command::new("notify-send")
+                                    .args([
+                                        "-u",
+                                        "critical",
+                                        "-a",
+                                        "Switch AGY Auth",
+                                        "-i",
+                                        "dialog-error",
+                                        "Antigravity Auth Switch Failed",
+                                        &format!("{err:#}"),
+                                    ])
+                                    .spawn();
+                            }
+                            eprintln!("error switching to {name}: {err:#}");
+                            return Err(err);
+                        }
                     }
-                    return Ok(Some(target_id));
                 }
                 _ => (),
             },
