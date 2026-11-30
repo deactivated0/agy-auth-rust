@@ -4,6 +4,10 @@
 .DS_Store
 
 # Local authentication data. NEVER COMMIT REAL CREDENTIALS.
+# `export` writes plaintext tokens as <email-or-alias>-<id>.json in the
+# working directory, so ignore JSON anywhere in the repo by default.
+# Force-add if a legitimate JSON file ever needs tracking.
+*.json
 .env
 .env.*
 !.env.example
