@@ -17,7 +17,7 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +395,145 @@ pub enum InputState {
     PromptAdd,
 }
 
+fn apply_usage(reg: &mut Registry, usage: &[(String, Result<quota::Usage, String>)]) -> bool {
+    let mut updated = false;
+    for a in &mut reg.accounts {
+        if let Some((_, Ok(u))) = usage.iter().find(|(uid, _)| uid == &a.id) {
+            if !u.plan.is_empty() {
+                a.plan = Some(u.plan.clone());
+            }
+            a.quota_5h = u.five_hour.as_ref().map(|b| b.remaining_percent);
+            a.quota_weekly = u.weekly.as_ref().map(|b| b.remaining_percent);
+            a.quota_reset_5h = u.five_hour.as_ref().and_then(|b| b.reset_time.clone());
+            a.quota_reset_weekly = u.weekly.as_ref().and_then(|b| b.reset_time.clone());
+            a.quota_group_desc = u.gemini_group().map(|g| g.description.clone());
+            updated = true;
+        }
+    }
+    updated
+}
+
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Send `hi` through the official `agy` CLI using the live login that was just
+/// written for the account. Runs headless with output discarded so it cannot
+/// disturb the dashboard, and is killed if it stalls waiting for input.
+fn run_live_agy_prompt() -> Result<(), String> {
+    let mut child = std::process::Command::new("agy")
+        .args(["--print", "hi"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to run agy: {e}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if started.elapsed() < PROMPT_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "agy prompt timed out after {}s",
+                    PROMPT_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => return Err(format!("waiting for agy: {e}")),
+        }
+    }
+}
+
+/// Trigger the weekly limit one account at a time. Each account is logged in,
+/// sent `hi` through the official `agy` CLI, then its quota is fetched; the
+/// previous live login is restored at the end. Sequential on purpose: running
+/// several agy sessions at once can make it fall back to the browser sign-in
+/// flow. Runs off the UI thread.
+fn trigger_weekly_all_async(
+    store_paths: crate::paths::Paths,
+    accounts: Vec<Account>,
+    active_id: String,
+    progress: std::sync::mpsc::Sender<String>,
+    done: std::sync::mpsc::Sender<Vec<(String, Result<quota::Usage, String>)>>,
+) {
+    std::thread::spawn(move || {
+        let store = Store::new(store_paths);
+        let original = if active_id.is_empty() {
+            None
+        } else {
+            store.read_snapshot(&active_id).ok()
+        };
+        let total = accounts.len();
+        let mut results = Vec::with_capacity(total);
+        for (index, account) in accounts.iter().enumerate() {
+            let _ = progress.send(format!(
+                "[{}/{}] Logging in to {} and sending hi...",
+                index + 1,
+                total,
+                account.email
+            ));
+            let outcome = match store.read_snapshot(&account.id) {
+                Ok(cred) => match store.write_live(&cred) {
+                    Ok(_) => {
+                        let prompt_err = run_live_agy_prompt().err();
+                        match quota::fetch(&cred) {
+                            Ok(usage) => Ok(usage),
+                            Err(e) => Err(match prompt_err {
+                                Some(p) => format!("{p}; quota: {e:#}"),
+                                None => format!("{e:#}"),
+                            }),
+                        }
+                    }
+                    Err(e) => Err(format!("write live token: {e:#}")),
+                },
+                Err(e) => Err(format!("read snapshot: {e:#}")),
+            };
+            results.push((account.id.clone(), outcome));
+            let _ = progress.send(format!(
+                "[{}/{}] {} checked.",
+                index + 1,
+                total,
+                account.email
+            ));
+        }
+        if let Some(cred) = original {
+            let _ = store.write_live(&cred);
+        }
+        let _ = done.send(results);
+    });
+}
+
+/// Send a prompt through the official `agy` CLI so the Antigravity turn is
+/// recorded against the active account (which is what makes the weekly limit
+/// bucket appear in the quota API). Runs off the UI thread.
+fn send_prompt_async(prompt: String, tx: std::sync::mpsc::Sender<Result<(), String>>) {
+    std::thread::spawn(move || {
+        let result = std::process::Command::new("agy")
+            .args(["--print", prompt.as_str()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to run agy: {e}"))
+            .and_then(|out| {
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let detail = stderr
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("agy exited with an error")
+                        .trim()
+                        .to_string();
+                    Err(detail)
+                }
+            });
+        let _ = tx.send(result);
+    });
+}
+
 pub fn dashboard(
     store: &Store,
     reg: &mut Registry,
@@ -413,8 +552,15 @@ pub fn dashboard(
         .unwrap_or(0);
     let mut offset = 0usize;
     let mut input_buf = String::new();
-    let mut status_msg = "Select account or enter command".to_string();
+    let mut status_msg =
+        "x: trigger weekly limit for all accounts  ·  or type a prompt + Enter".to_string();
     let mut state = InputState::Normal;
+    let mut batch_running = false;
+    let mut batch_started: Option<Instant> = None;
+    let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel::<String>();
+    let (batch_tx, batch_rx) =
+        std::sync::mpsc::channel::<Vec<(String, Result<quota::Usage, String>)>>();
 
     let (bg_tx, bg_rx) = std::sync::mpsc::channel();
     {
@@ -430,21 +576,7 @@ pub fn dashboard(
     loop {
         if let Ok(usage) = bg_rx.try_recv() {
             let cur_id = reg.accounts.get(selected).map(|a| a.id.clone());
-            let mut updated = false;
-            for a in &mut reg.accounts {
-                if let Some((_, Ok(u))) = usage.iter().find(|(uid, _)| uid == &a.id) {
-                    if !u.plan.is_empty() {
-                        a.plan = Some(u.plan.clone());
-                    }
-                    a.quota_5h = u.five_hour.as_ref().map(|b| b.remaining_percent);
-                    a.quota_weekly = u.weekly.as_ref().map(|b| b.remaining_percent);
-                    a.quota_reset_5h = u.five_hour.as_ref().and_then(|b| b.reset_time.clone());
-                    a.quota_reset_weekly = u.weekly.as_ref().and_then(|b| b.reset_time.clone());
-                    a.quota_group_desc = u.gemini_group().map(|g| g.description.clone());
-                    updated = true;
-                }
-            }
-            if updated {
+            if apply_usage(reg, &usage) {
                 let _ = reg.normalize();
                 let _ = store.save(reg);
                 if let Some(ref cid) = cur_id {
@@ -452,6 +584,58 @@ pub fn dashboard(
                         selected = pos;
                     }
                 }
+            }
+        }
+        if let Ok(msg) = progress_rx.try_recv() {
+            status_msg = msg;
+        }
+        if let Ok(results) = batch_rx.try_recv() {
+            batch_running = false;
+            let elapsed = batch_started
+                .take()
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or_default();
+            apply_usage(reg, &results);
+            let _ = reg.normalize();
+            let _ = store.save(reg);
+            let reported = results
+                .iter()
+                .filter(|(_, r)| matches!(r, Ok(u) if u.weekly.is_some()))
+                .count();
+            let failed = results.iter().filter(|(_, r)| r.is_err()).count();
+            let total = results.len();
+            status_msg = if failed > 0 {
+                format!(
+                    "Weekly limit: {reported}/{total} accounts reported ({failed} failed) in {elapsed:.1}s."
+                )
+            } else {
+                format!(
+                    "Weekly limit triggered for all {total} accounts ({reported} reported) in {elapsed:.1}s."
+                )
+            };
+        }
+        if let Ok(result) = prompt_rx.try_recv() {
+            match result {
+                Ok(()) => {
+                    let usage = quota::fetch_all(store, &reg.accounts);
+                    apply_usage(reg, &usage);
+                    let _ = reg.normalize();
+                    let _ = store.save(reg);
+                    selected = selected.min(reg.accounts.len().saturating_sub(1));
+                    status_msg = match reg.accounts.get(selected) {
+                        Some(a) => match a.quota_weekly {
+                            Some(p) => {
+                                format!("{} weekly limit: {p:.2}% remaining.", a.email)
+                            }
+                            None => format!(
+                                "Prompt sent, but {} still reports no weekly bucket.",
+                                a.email
+                            ),
+                        },
+                        None => "Prompt sent.".to_string(),
+                    };
+                }
+                Err(e) => status_msg = format!("Antigravity prompt failed: {e}"),
             }
         }
         if reg.accounts.is_empty() {
@@ -657,10 +841,18 @@ pub fn dashboard(
                 _ => (),
             },
             InputState::Normal => match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(None)
                 }
+                KeyCode::Char(c)
+                    if !input_buf.is_empty()
+                        && !c.is_ascii_digit()
+                        && (c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_') =>
+                {
+                    input_buf.push(c);
+                    status_msg = format!("Press Enter to send \"{input_buf}\" to Antigravity.");
+                }
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
                 KeyCode::Up | KeyCode::Char('k') => {
                     selected = selected.saturating_sub(1);
                     input_buf.clear();
@@ -717,20 +909,7 @@ pub fn dashboard(
                     };
                     render_frame(&lines, height, width)?;
                     let usage = quota::fetch_all(store, &reg.accounts);
-                    for a in &mut reg.accounts {
-                        if let Some((_, Ok(u))) = usage.iter().find(|(uid, _)| uid == &a.id) {
-                            if !u.plan.is_empty() {
-                                a.plan = Some(u.plan.clone());
-                            }
-                            a.quota_5h = u.five_hour.as_ref().map(|b| b.remaining_percent);
-                            a.quota_weekly = u.weekly.as_ref().map(|b| b.remaining_percent);
-                            a.quota_reset_5h =
-                                u.five_hour.as_ref().and_then(|b| b.reset_time.clone());
-                            a.quota_reset_weekly =
-                                u.weekly.as_ref().and_then(|b| b.reset_time.clone());
-                            a.quota_group_desc = u.gemini_group().map(|g| g.description.clone());
-                        }
-                    }
+                    apply_usage(reg, &usage);
                     let _ = reg.normalize();
                     let _ = store.save(reg);
                     status_msg =
@@ -741,7 +920,30 @@ pub fn dashboard(
                     status_msg = "Enter path to credential or backup JSON:".to_string();
                     input_buf.clear();
                 }
-                KeyCode::Char(c) if c.is_ascii_digit() => {
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    if batch_running {
+                        status_msg =
+                            "Already triggering the weekly limit for all accounts...".to_string();
+                    } else if reg.accounts.is_empty() {
+                        status_msg = "No accounts to trigger.".to_string();
+                    } else {
+                        batch_running = true;
+                        batch_started = Some(Instant::now());
+                        status_msg = format!(
+                            "Triggering weekly limits one account at a time ({} total)...",
+                            reg.accounts.len()
+                        );
+                        trigger_weekly_all_async(
+                            store.paths.clone(),
+                            reg.accounts.clone(),
+                            reg.active.clone(),
+                            progress_tx.clone(),
+                            batch_tx.clone(),
+                        );
+                    }
+                    input_buf.clear();
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() || c.is_ascii_alphabetic() || c == ' ' => {
                     input_buf.push(c);
                     if let Ok(num) = input_buf.parse::<usize>() {
                         if num >= 1 && num <= reg.accounts.len() {
@@ -753,12 +955,17 @@ pub fn dashboard(
                             status_msg =
                                 format!("Row #{num} out of range (1-{})", reg.accounts.len());
                         }
+                    } else {
+                        status_msg =
+                            format!("Prompt \"{}\": Enter sends it to Antigravity.", input_buf);
                     }
                 }
                 KeyCode::Backspace => {
                     input_buf.pop();
                     if input_buf.is_empty() {
-                        status_msg = "Select account or enter command".to_string();
+                        status_msg =
+                            "x: trigger weekly limit for all accounts  ·  or type a prompt + Enter"
+                                .to_string();
                     } else if let Ok(num) = input_buf.parse::<usize>() {
                         if num >= 1 && num <= reg.accounts.len() {
                             selected = num - 1;
@@ -766,6 +973,13 @@ pub fn dashboard(
                     }
                 }
                 KeyCode::Enter => {
+                    if !input_buf.trim().is_empty() && input_buf.trim().parse::<usize>().is_err() {
+                        let prompt = input_buf.trim().to_string();
+                        input_buf.clear();
+                        status_msg = format!("Sending \"{prompt}\" to Antigravity...");
+                        send_prompt_async(prompt, prompt_tx.clone());
+                        continue;
+                    }
                     if !input_buf.is_empty() {
                         if let Ok(num) = input_buf.parse::<usize>() {
                             if num >= 1 && num <= reg.accounts.len() {
@@ -1361,9 +1575,11 @@ fn build_horizontal_lines(
         vec![
             span("  ", C_TEXT),
             span("[D]", C_KEY),
-            span("    Delete Account       ", C_TEXT),
+            span("  Delete Account   ", C_TEXT),
+            span("[X]", C_KEY),
+            span(" Trigger All Weekly   ", C_TEXT),
             span("[I]", C_KEY),
-            span(" Import Backup", C_TEXT),
+            span(" Import", C_TEXT),
         ],
         w_right_inner,
         C_BORDER,
@@ -1838,15 +2054,17 @@ fn build_compact_lines(
         span("│", b_border),
         span("  ", C_TEXT),
         span(format!("[1-{}]", total_count), C_KEY),
-        span(" SWITCH   ", C_TEXT),
+        span(" SWITCH ", C_TEXT),
         span("[A]", C_KEY),
-        span(" ADD   ", C_TEXT),
+        span(" ADD  ", C_TEXT),
         span("[D]", C_KEY),
-        span(" DEL   ", C_TEXT),
+        span(" DEL  ", C_TEXT),
+        span("[X]", C_KEY),
+        span(" ALL  ", C_TEXT),
         span("[I]", C_KEY),
-        span(" IMP   ", C_TEXT),
+        span(" IMP  ", C_TEXT),
         span("[R]", C_KEY),
-        span(" REFRESH   ", C_TEXT),
+        span(" REF  ", C_TEXT),
         span("[Q]", C_KEY),
         span(" QUIT", C_TEXT),
         span(" │", b_border),

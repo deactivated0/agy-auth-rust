@@ -269,7 +269,19 @@ fn merge_groups(daily: Vec<Group>, prod: Vec<Group>) -> Vec<Group> {
     merged
 }
 
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build()
+}
+
 pub fn fetch(c: &Credential) -> Result<Usage> {
+    fetch_with_agent(c, &agent())
+}
+
+/// Same as [`fetch`], but with a caller-provided agent so a batch can reuse
+/// TLS connections between accounts instead of handshaking for each one.
+fn fetch_with_agent(c: &Credential, ag: &ureq::Agent) -> Result<Usage> {
     let expired = chrono::DateTime::parse_from_rfc3339(c.token_field("expiry"))
         .map(|t| t.with_timezone(&Utc) < Utc::now() + chrono::Duration::seconds(30))
         .unwrap_or(false);
@@ -279,12 +291,9 @@ pub fn fetch(c: &Credential) -> Result<Usage> {
         c.token_field("access_token").to_owned()
     };
     let project = project(c);
-    let ag = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .build();
 
     let assist = post(
-        &ag,
+        ag,
         API,
         "loadCodeAssist",
         &access,
@@ -315,23 +324,29 @@ pub fn fetch(c: &Credential) -> Result<Usage> {
 
     let quota_payload = json!({"project": assist_project});
 
-    // Query daily backend first (tracks live Antigravity Gemini model usage)
-    let daily_res = post(
-        &ag,
-        DAILY_API,
-        "retrieveUserQuotaSummary",
-        &access,
-        &quota_payload,
-    );
-
-    // Query prod backend (tracks standard/prod/3P usage, and fallback for free tier)
-    let prod_res = post(
-        &ag,
-        API,
-        "retrieveUserQuotaSummary",
-        &access,
-        &quota_payload,
-    );
+    // The daily (live Gemini usage) and prod (standard/prod/3P and free-tier
+    // fallback) backends are independent, so query them concurrently.
+    let (daily_res, prod_res) = thread::scope(|scope| {
+        let daily_agent = ag.clone();
+        let access = &access;
+        let payload = &quota_payload;
+        let daily = scope.spawn(move || {
+            post(
+                &daily_agent,
+                DAILY_API,
+                "retrieveUserQuotaSummary",
+                access,
+                payload,
+            )
+        });
+        let prod = post(ag, API, "retrieveUserQuotaSummary", access, payload);
+        (
+            daily
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("daily quota request panicked"))),
+            prod,
+        )
+    });
 
     let daily_groups = daily_res.ok().map(|s| parse_groups(&s)).unwrap_or_default();
     let prod_groups = prod_res.ok().map(|s| parse_groups(&s)).unwrap_or_default();
@@ -371,18 +386,24 @@ pub fn fetch_all(store: &Store, accounts: &[Account]) -> Vec<(String, Result<Usa
     let queue = Arc::new(Mutex::new(work));
     let (tx, rx) = mpsc::channel();
     thread::scope(|scope| {
-        for _ in 0..accounts.len().min(4) {
+        for _ in 0..accounts.len().min(8) {
             let queue = Arc::clone(&queue);
             let tx = tx.clone();
-            scope.spawn(move || loop {
-                let id = queue.lock().expect("queue mutex poisoned").pop_front();
-                let Some(id) = id else { break };
-                let output = store
-                    .read_snapshot(&id)
-                    .and_then(|c| fetch(&c))
-                    .map_err(|e| e.to_string());
-                if tx.send((id, output)).is_err() {
-                    break;
+            scope.spawn(move || {
+                // One agent per worker: reuses TLS connections across the
+                // accounts this worker handles without contending on a single
+                // shared pool between threads (which measurably serializes).
+                let agent = agent();
+                loop {
+                    let id = queue.lock().expect("queue mutex poisoned").pop_front();
+                    let Some(id) = id else { break };
+                    let output = store
+                        .read_snapshot(&id)
+                        .and_then(|c| fetch_with_agent(&c, &agent))
+                        .map_err(|e| e.to_string());
+                    if tx.send((id, output)).is_err() {
+                        break;
+                    }
                 }
             });
         }

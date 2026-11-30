@@ -87,6 +87,8 @@ Launch the standalone dashboard at any time with `agy-switch`:
 | <kbd>↑</kbd> / <kbd>k</kbd>, <kbd>↓</kbd> / <kbd>j</kbd> | Navigate accounts |
 | <kbd>1</kbd> - <kbd>9</kbd> | Instant direct selection by account number |
 | <kbd>Enter</kbd> | Switch to selected account immediately |
+| <kbd>x</kbd> / <kbd>X</kbd> | Automatically trigger the weekly limit for **every** account, one at a time: logs in to each, sends `hi` through `agy`, refreshes its quotas, then restores the previous login |
+| type a prompt + <kbd>Enter</kbd> (e.g. `hi`) | Send the prompt through `agy` for the active account so its weekly limit is triggered, then refresh quotas |
 | <kbd>r</kbd> / <kbd>R</kbd> | Force refresh live quotas from backend |
 | <kbd>a</kbd> / <kbd>A</kbd> | Register / snapshot current active CLI session |
 | <kbd>d</kbd> / <kbd>D</kbd> | Remove account from switcher (requires confirmation) |
