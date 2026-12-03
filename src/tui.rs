@@ -1,6 +1,6 @@
 use crate::{
     app::{activate, import_one, GcpFlags, Target},
-    model::{Account, Registry},
+    model::{Account, Credential, Registry},
     oauth, quota,
     store::Store,
 };
@@ -393,6 +393,7 @@ pub enum InputState {
     ConfirmDelete(String, String),
     PromptImport,
     PromptAdd,
+    PromptCode,
 }
 
 fn apply_usage(reg: &mut Registry, usage: &[(String, Result<quota::Usage, String>)]) -> bool {
@@ -561,6 +562,12 @@ pub fn dashboard(
     let (progress_tx, progress_rx) = std::sync::mpsc::channel::<String>();
     let (batch_tx, batch_rx) =
         std::sync::mpsc::channel::<Vec<(String, Result<quota::Usage, String>)>>();
+    let (login_tx, login_rx) = std::sync::mpsc::channel::<Result<Credential, String>>();
+    let mut pending_login: Option<oauth::LoginPending> = None;
+    let (refresh_tx, refresh_rx) =
+        std::sync::mpsc::channel::<Vec<(String, Result<quota::Usage, String>)>>();
+    let mut refresh_running = false;
+    let mut refresh_started: Option<Instant> = None;
 
     let (bg_tx, bg_rx) = std::sync::mpsc::channel();
     {
@@ -614,6 +621,40 @@ pub fn dashboard(
                 )
             };
         }
+        if let Ok(results) = refresh_rx.try_recv() {
+            refresh_running = false;
+            let elapsed = refresh_started
+                .take()
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or_default();
+            let cur_id = reg.accounts.get(selected).map(|a| a.id.clone());
+            apply_usage(reg, &results);
+            let _ = reg.normalize();
+            let _ = store.save(reg);
+            if let Some(cid) = cur_id {
+                if let Some(pos) = reg.accounts.iter().position(|a| a.id == cid) {
+                    selected = pos;
+                }
+            }
+            let total = results.len();
+            let failed = results.iter().filter(|(_, r)| r.is_err()).count();
+            status_msg = if failed > 0 {
+                format!(
+                    "Quotas refreshed for {}/{total} accounts ({failed} failed) in {elapsed:.1}s.",
+                    total - failed
+                )
+            } else {
+                format!("Quotas refreshed for all {total} accounts in {elapsed:.1}s.")
+            };
+        }
+        if refresh_running && !batch_running {
+            if let Some(started) = refresh_started {
+                status_msg = format!(
+                    "Refreshing quotas... {:.1}s elapsed",
+                    started.elapsed().as_secs_f32()
+                );
+            }
+        }
         if let Ok(result) = prompt_rx.try_recv() {
             match result {
                 Ok(()) => {
@@ -636,6 +677,32 @@ pub fn dashboard(
                     };
                 }
                 Err(e) => status_msg = format!("Antigravity prompt failed: {e}"),
+            }
+        }
+        if let Ok(result) = login_rx.try_recv() {
+            match result {
+                Ok(cred) => {
+                    let email = cred.email.clone();
+                    match store.upsert(reg, &cred, "") {
+                        Ok((account, inserted)) => {
+                            let _ = reg.normalize();
+                            let _ = store.save(reg);
+                            if let Some(pos) = reg.accounts.iter().position(|a| a.id == account.id)
+                            {
+                                selected = pos;
+                            }
+                            status_msg = if inserted {
+                                format!("Signed in and added {email}.")
+                            } else {
+                                format!("Signed in; {email} was already in the list.")
+                            };
+                        }
+                        Err(e) => {
+                            status_msg = format!("Signed in as {email}, but saving failed: {e:#}")
+                        }
+                    }
+                }
+                Err(e) => status_msg = format!("OAuth login failed: {e}"),
             }
         }
         if reg.accounts.is_empty() {
@@ -737,13 +804,25 @@ pub fn dashboard(
             InputState::PromptAdd => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     match store.read_live() {
-                        Ok(cred) => {
-                            let email = cred.email.clone();
-                            let _ = store.upsert(reg, &cred, "");
-                            let _ = reg.normalize();
-                            let _ = store.save(reg);
-                            status_msg = format!("Added current CLI session for {email}.");
-                        }
+                        Ok(cred) => match store.upsert(reg, &cred, "") {
+                            Ok((account, inserted)) => {
+                                let _ = reg.normalize();
+                                let _ = store.save(reg);
+                                if let Some(pos) =
+                                    reg.accounts.iter().position(|a| a.id == account.id)
+                                {
+                                    selected = pos;
+                                }
+                                status_msg = if inserted {
+                                    format!("Added current CLI session for {}.", account.email)
+                                } else {
+                                    format!("{} is already in the list.", account.email)
+                                };
+                            }
+                            Err(e) => {
+                                status_msg = format!("Failed to add current CLI session: {e:#}");
+                            }
+                        },
                         Err(e) => {
                             status_msg = format!("Failed to read live CLI credential: {e}");
                         }
@@ -752,52 +831,63 @@ pub fn dashboard(
                     input_buf.clear();
                 }
                 KeyCode::Char('l') | KeyCode::Char('L') => {
-                    status_msg = "Opening browser for Google OAuth login...".to_string();
-                    let lines = if horizontal {
-                        build_horizontal_lines(
-                            reg,
-                            selected,
-                            offset,
-                            vault_visible,
-                            &input_buf,
-                            &status_msg,
-                            &state,
-                            &pad,
-                            height,
-                        )
-                    } else {
-                        build_compact_lines(
-                            reg,
-                            selected,
-                            offset,
-                            vault_visible,
-                            &input_buf,
-                            &status_msg,
-                            &state,
-                            &pad,
-                        )
-                    };
-                    let _ = render_frame(&lines, height, width);
-                    match oauth::login(false, "", false) {
-                        Ok(cred) => {
-                            let email = cred.email.clone();
-                            let _ = store.upsert(reg, &cred, "");
-                            let _ = reg.normalize();
-                            let _ = store.save(reg);
-                            status_msg = format!("Signed in and added {email}.");
+                    // Never read stdin here: the dashboard owns the terminal, so a
+                    // blocking prompt would freeze the UI and garble the screen.
+                    input_buf.clear();
+                    match oauth::login_url(false, "") {
+                        Ok((url, pending)) => {
+                            pending_login = Some(pending);
+                            state = InputState::PromptCode;
+                            status_msg = match oauth::open_login_browser(&url) {
+                                Ok(()) => {
+                                    "Browser opened. Paste callback URL + Enter · Esc cancels"
+                                        .to_string()
+                                }
+                                Err(e) => format!("Open this URL to sign in: {url} ({e})"),
+                            };
                         }
                         Err(e) => {
                             status_msg = format!("OAuth login failed: {e}");
+                            state = InputState::Normal;
                         }
                     }
-                    state = InputState::Normal;
-                    input_buf.clear();
                 }
                 _ => {
                     status_msg = "Add canceled.".to_string();
                     state = InputState::Normal;
                     input_buf.clear();
                 }
+            },
+            InputState::PromptCode => match key.code {
+                KeyCode::Esc => {
+                    pending_login = None;
+                    status_msg = "OAuth login canceled.".to_string();
+                    state = InputState::Normal;
+                    input_buf.clear();
+                }
+                KeyCode::Enter => {
+                    let raw = input_buf.trim().to_string();
+                    input_buf.clear();
+                    if raw.is_empty() {
+                        status_msg = "Paste the callback URL from the browser first.".to_string();
+                    } else if let Some(pending) = pending_login.take() {
+                        state = InputState::Normal;
+                        status_msg = "Exchanging authorization code...".to_string();
+                        let tx = login_tx.clone();
+                        std::thread::spawn(move || {
+                            let result =
+                                oauth::complete_login(pending, &raw).map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(result);
+                        });
+                    }
+                }
+                KeyCode::Backspace => {
+                    input_buf.pop();
+                }
+                KeyCode::Char(c) => {
+                    input_buf.push(c);
+                }
+                _ => (),
             },
             InputState::PromptImport => match key.code {
                 KeyCode::Enter => {
@@ -882,38 +972,27 @@ pub fn dashboard(
                     input_buf.clear();
                 }
                 KeyCode::Char('r') | KeyCode::Char('R') => {
-                    status_msg = "Fetching quotas from Code Assist API...".to_string();
-                    let lines = if horizontal {
-                        build_horizontal_lines(
-                            reg,
-                            selected,
-                            offset,
-                            vault_visible,
-                            &input_buf,
-                            &status_msg,
-                            &state,
-                            &pad,
-                            height,
-                        )
+                    // Refresh off the UI thread: a full sweep takes several
+                    // seconds, and blocking here made the dashboard look frozen.
+                    if refresh_running {
+                        status_msg = "Quota refresh already in progress...".to_string();
+                    } else if reg.accounts.is_empty() {
+                        status_msg = "No accounts to refresh.".to_string();
                     } else {
-                        build_compact_lines(
-                            reg,
-                            selected,
-                            offset,
-                            vault_visible,
-                            &input_buf,
-                            &status_msg,
-                            &state,
-                            &pad,
-                        )
-                    };
-                    render_frame(&lines, height, width)?;
-                    let usage = quota::fetch_all(store, &reg.accounts);
-                    apply_usage(reg, &usage);
-                    let _ = reg.normalize();
-                    let _ = store.save(reg);
-                    status_msg =
-                        "Quotas refreshed and premium accounts resorted to top.".to_string();
+                        refresh_running = true;
+                        refresh_started = Some(Instant::now());
+                        status_msg =
+                            format!("Refreshing quotas for {} accounts...", reg.accounts.len());
+                        let store_paths = store.paths.clone();
+                        let accounts = reg.accounts.clone();
+                        let tx = refresh_tx.clone();
+                        std::thread::spawn(move || {
+                            let refresh_store = Store::new(store_paths);
+                            let usage = quota::fetch_all(&refresh_store, &accounts);
+                            let _ = tx.send(usage);
+                        });
+                    }
+                    input_buf.clear();
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     state = InputState::PromptImport;
@@ -1605,7 +1684,7 @@ fn build_horizontal_lines(
                 format!("{input_buf}_")
             }
         }
-        InputState::PromptImport => format!("{input_buf}_"),
+        InputState::PromptImport | InputState::PromptCode => format!("{input_buf}_"),
         InputState::ConfirmDelete(_, _) | InputState::PromptAdd => "_".to_string(),
     };
     right_box_lines.push(box_row(
@@ -2078,7 +2157,7 @@ fn build_compact_lines(
                 format!("{input_buf}_")
             }
         }
-        InputState::PromptImport => format!("{input_buf}_"),
+        InputState::PromptImport | InputState::PromptCode => format!("{input_buf}_"),
         InputState::ConfirmDelete(_, _) | InputState::PromptAdd => "_".to_string(),
     };
     let prompt_val = trunc_str(&prompt_display, 12);

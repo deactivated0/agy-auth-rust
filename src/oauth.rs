@@ -176,7 +176,19 @@ fn open_url(url: &str) -> Result<()> {
     drop(result);
     Ok(())
 }
-pub fn login(gcp: bool, agy_bin: &str, no_browser: bool) -> Result<Credential> {
+/// State for a login that has been started but not completed. Kept so callers
+/// that own the terminal (the TUI) can collect the callback code themselves
+/// instead of blocking on stdin.
+pub struct LoginPending {
+    id: String,
+    secret: String,
+    state: String,
+    verifier: String,
+    gcp: bool,
+}
+
+/// Build the Google consent URL and the matching exchange state.
+pub fn login_url(gcp: bool, agy_bin: &str) -> Result<(String, LoginPending)> {
     let (id, secret) = client(gcp, agy_bin)?;
     let state = random_url(24);
     let verifier = random_url(32);
@@ -192,24 +204,32 @@ pub fn login(gcp: bool, agy_bin: &str, no_browser: bool) -> Result<Credential> {
         .append_pair("response_type", "code")
         .append_pair("scope", if gcp { GCP_SCOPES } else { SCOPES })
         .append_pair("state", &state);
-    println!("Open this URL to sign in:\n{}", url.as_str());
-    if !no_browser {
-        if let Err(e) = open_url(url.as_str()) {
-            eprintln!("Browser could not open automatically: {e}");
-        }
-    }
-    print!("Paste authorization code or callback URL: ");
-    io::stdout().flush()?;
-    let mut raw = String::new();
-    io::stdin().read_line(&mut raw)?;
-    let code = normalize_code(&raw, &state)?;
+    Ok((
+        url.to_string(),
+        LoginPending {
+            id,
+            secret,
+            state,
+            verifier,
+            gcp,
+        },
+    ))
+}
+
+pub fn open_login_browser(url: &str) -> Result<()> {
+    open_url(url)
+}
+
+/// Exchange a pasted callback URL (or bare code) for credentials.
+pub fn complete_login(pending: LoginPending, raw: &str) -> Result<Credential> {
+    let code = normalize_code(raw, &pending.state)?;
     let res = agent()
         .post("https://oauth2.googleapis.com/token")
         .send_form(&[
-            ("client_id", id.as_str()),
-            ("client_secret", secret.as_str()),
+            ("client_id", pending.id.as_str()),
+            ("client_secret", pending.secret.as_str()),
             ("code", code.as_str()),
-            ("code_verifier", verifier.as_str()),
+            ("code_verifier", pending.verifier.as_str()),
             ("grant_type", "authorization_code"),
             ("redirect_uri", REDIRECT),
         ])
@@ -231,7 +251,25 @@ pub fn login(gcp: bool, agy_bin: &str, no_browser: bool) -> Result<Credential> {
     {
         bail!("OAuth did not return a refresh_token; revoke consent and retry");
     }
-    response_credential(&response, if gcp { "gcp" } else { "consumer" })
+    response_credential(&response, if pending.gcp { "gcp" } else { "consumer" })
+}
+
+/// Full interactive login: print the URL, open the browser and read the
+/// callback code from stdin. The TUI uses [`login_url`] and
+/// [`complete_login`] instead, because it owns the terminal.
+pub fn login(gcp: bool, agy_bin: &str, no_browser: bool) -> Result<Credential> {
+    let (url, pending) = login_url(gcp, agy_bin)?;
+    println!("Open this URL to sign in:\n{url}");
+    if !no_browser {
+        if let Err(e) = open_url(&url) {
+            eprintln!("Browser could not open automatically: {e}");
+        }
+    }
+    print!("Paste authorization code or callback URL: ");
+    io::stdout().flush()?;
+    let mut raw = String::new();
+    io::stdin().read_line(&mut raw)?;
+    complete_login(pending, &raw)
 }
 fn response_credential(v: &Value, auth: &str) -> Result<Credential> {
     let token = json!({
